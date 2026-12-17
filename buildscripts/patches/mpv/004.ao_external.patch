@@ -1,0 +1,279 @@
+diff --git a/audio/out/ao.c b/audio/out/ao.c
+index e797ad3..00fe52d 100644
+--- a/audio/out/ao.c
++++ b/audio/out/ao.c
+@@ -53,6 +53,7 @@ extern const struct ao_driver audio_out_wasapi;
+ extern const struct ao_driver audio_out_pcm;
+ extern const struct ao_driver audio_out_lavc;
+ extern const struct ao_driver audio_out_sdl;
++extern const struct ao_driver audio_out_external;
+ 
+ static const struct ao_driver * const audio_out_drivers[] = {
+ // native:
+@@ -100,6 +101,7 @@ static const struct ao_driver * const audio_out_drivers[] = {
+ #if HAVE_COREAUDIO
+     &audio_out_coreaudio_exclusive,
+ #endif
++    &audio_out_external,
+     &audio_out_pcm,
+     &audio_out_lavc,
+     NULL
+diff --git a/audio/out/ao_external.c b/audio/out/ao_external.c
+new file mode 100644
+index 0000000..3eb5e8d
+--- /dev/null
++++ b/audio/out/ao_external.c
+@@ -0,0 +1,241 @@
++/*
++ * Pull-mode audio output that hands PCM to a sink supplied by the embedding
++ * application (yinyue/MusicDownloader). The application passes the address of
++ * its sink table through --external-sink; mpv never links against it.
++ *
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#include "ao.h"
++#include "internal.h"
++#include "audio/format.h"
++#include "common/msg.h"
++#include "options/m_option.h"
++#include "osdep/timer.h"
++
++// ---- ABI shared with the application (keep in sync with yy_audio_sink.h) ----
++
++#define YY_SINK_ABI_VERSION 1
++
++enum {
++    YY_SINK_FORMAT_S16 = 1,   // interleaved signed 16-bit, native endian
++    YY_SINK_FORMAT_S32 = 2,   // interleaved signed 32-bit, MSB aligned
++    YY_SINK_FORMAT_FLOAT = 3, // interleaved 32-bit float
++};
++
++enum {
++    YY_SINK_LOG_ERROR = 0,
++    YY_SINK_LOG_WARN = 1,
++    YY_SINK_LOG_INFO = 2,
++    YY_SINK_LOG_DEBUG = 3,
++};
++
++struct yy_sink_format {
++    int sample_rate;          // in: source rate; out: rate the sink plays
++    int channels;             // in: source channels; out: channels accepted
++    int format;               // in: preferred YY_SINK_FORMAT_*; out: accepted
++    int buffer_frames;        // out: device buffer in frames (0: unknown)
++};
++
++struct yy_sink_host {
++    int abi_version;
++    void *ao;
++    // Fills frames of interleaved audio in the accepted format; silence is
++    // written for anything mpv cannot provide. Returns frames of real audio.
++    int (*read)(void *ao, void *data, int frames, int64_t out_time_us);
++    void (*request_reload)(void *ao);
++    int64_t (*now_us)(void);
++    void (*log)(void *ao, int level, const char *message);
++};
++
++struct yy_sink {
++    int abi_version;
++    // Opens the device for fmt and may adjust it. config is the --external-config
++    // string. Returns a session, or NULL when the device cannot play now.
++    void *(*open)(const struct yy_sink_host *host, struct yy_sink_format *fmt,
++                  const char *config);
++    void (*start)(void *session);
++    void (*reset)(void *session);
++    void (*close)(void *session);
++};
++
++// ---------------------------------------------------------------------------
++
++struct priv {
++    int64_t sink_address;
++    char *config;
++
++    const struct yy_sink *sink;
++    struct yy_sink_host host;
++    void *session;
++};
++
++static int host_read(void *opaque, void *data, int frames, int64_t out_time_us)
++{
++    struct ao *ao = opaque;
++    void *planes[1] = {data};
++    return ao_read_data(ao, planes, frames, out_time_us);
++}
++
++static void host_request_reload(void *opaque)
++{
++    ao_request_reload((struct ao *)opaque);
++}
++
++static int64_t host_now_us(void)
++{
++    return mp_time_us();
++}
++
++static void host_log(void *opaque, int level, const char *message)
++{
++    struct ao *ao = opaque;
++    int msgl = level <= YY_SINK_LOG_ERROR ? MSGL_ERR :
++               level == YY_SINK_LOG_WARN ? MSGL_WARN :
++               level == YY_SINK_LOG_INFO ? MSGL_INFO : MSGL_V;
++    if (ao->probing && msgl < MSGL_V)
++        msgl = MSGL_V;
++    MP_MSG(ao, msgl, "%s\n", message ? message : "");
++}
++
++static int sink_format_for(int af_format)
++{
++    switch (af_fmt_from_planar(af_format)) {
++    case AF_FORMAT_U8:
++    case AF_FORMAT_S16:
++        return YY_SINK_FORMAT_S16;
++    case AF_FORMAT_S32:
++    case AF_FORMAT_S64:
++        return YY_SINK_FORMAT_S32;
++    default:
++        return YY_SINK_FORMAT_FLOAT;
++    }
++}
++
++static int af_format_for(int sink_format)
++{
++    switch (sink_format) {
++    case YY_SINK_FORMAT_S16: return AF_FORMAT_S16;
++    case YY_SINK_FORMAT_S32: return AF_FORMAT_S32;
++    case YY_SINK_FORMAT_FLOAT: return AF_FORMAT_FLOAT;
++    default: return 0;
++    }
++}
++
++static void uninit(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    if (p->sink && p->session)
++        p->sink->close(p->session);
++    p->session = NULL;
++}
++
++static int init(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    if (!p->sink_address) {
++        MP_MSG(ao, ao->probing ? MSGL_V : MSGL_ERR, "no sink registered\n");
++        return -1;
++    }
++    p->sink = (const struct yy_sink *)(intptr_t)p->sink_address;
++    if (p->sink->abi_version != YY_SINK_ABI_VERSION) {
++        MP_ERR(ao, "sink ABI %d, expected %d\n", p->sink->abi_version,
++               YY_SINK_ABI_VERSION);
++        return -1;
++    }
++
++    if (af_fmt_is_spdif(ao->format))
++        ao->format = AF_FORMAT_FLOAT;
++
++    struct mp_chmap_sel sel = {0};
++    mp_chmap_sel_add_waveext_def(&sel);
++    if (!ao_chmap_sel_adjust(ao, &sel, &ao->channels))
++        return -1;
++
++    p->host = (struct yy_sink_host){
++        .abi_version = YY_SINK_ABI_VERSION,
++        .ao = ao,
++        .read = host_read,
++        .request_reload = host_request_reload,
++        .now_us = host_now_us,
++        .log = host_log,
++    };
++    struct yy_sink_format fmt = {
++        .sample_rate = ao->samplerate,
++        .channels = ao->channels.num,
++        .format = sink_format_for(ao->format),
++    };
++    p->session = p->sink->open(&p->host, &fmt, p->config ? p->config : "");
++    if (!p->session)
++        return -1;
++
++    int format = af_format_for(fmt.format);
++    if (!format || fmt.sample_rate <= 0 || fmt.channels <= 0) {
++        MP_ERR(ao, "sink accepted an invalid format\n");
++        uninit(ao);
++        return -1;
++    }
++    if (fmt.channels != ao->channels.num &&
++        !ao_chmap_sel_get_def(ao, &sel, &ao->channels, fmt.channels))
++    {
++        MP_ERR(ao, "sink accepted %d channels, no layout\n", fmt.channels);
++        uninit(ao);
++        return -1;
++    }
++    ao->format = format;
++    ao->samplerate = fmt.sample_rate;
++    if (fmt.buffer_frames > 0)
++        ao->device_buffer = fmt.buffer_frames;
++    MP_VERBOSE(ao, "sink plays %d Hz, %d channels, %s\n", ao->samplerate,
++               ao->channels.num, af_fmt_to_str(ao->format));
++    return 1;
++}
++
++static void start(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    if (p->session)
++        p->sink->start(p->session);
++}
++
++static void reset(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++    if (p->session)
++        p->sink->reset(p->session);
++}
++
++#define OPT_BASE_STRUCT struct priv
++
++const struct ao_driver audio_out_external = {
++    .description = "Application-provided sink",
++    .name = "external",
++    .init = init,
++    .uninit = uninit,
++    .reset = reset,
++    .start = start,
++    .priv_size = sizeof(struct priv),
++    .options = (const struct m_option[]) {
++        {"sink", OPT_INT64(sink_address)},
++        {"config", OPT_STRING(config)},
++        {0}
++    },
++    .options_prefix = "external",
++};
+diff --git a/wscript_build.py b/wscript_build.py
+index 9c5492e..585e5f2 100644
+--- a/wscript_build.py
++++ b/wscript_build.py
+@@ -252,6 +252,7 @@ def build(ctx):
+         ( "audio/out/ao_coreaudio_exclusive.c",  "coreaudio" ),
+         ( "audio/out/ao_coreaudio_properties.c", "coreaudio" ),
+         ( "audio/out/ao_coreaudio_utils.c",      "coreaudio || audiounit" ),
++        ( "audio/out/ao_external.c" ),
+         ( "audio/out/ao_jack.c",                 "jack" ),
+         ( "audio/out/ao_lavc.c" ),
+         ( "audio/out/ao_null.c" ),
